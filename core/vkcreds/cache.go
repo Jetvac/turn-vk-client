@@ -135,6 +135,32 @@ type guest struct {
 // not run out in the middle of a fetch.
 const guestMargin = 30 * time.Minute
 
+// keepExpired: a guest past its expiry stays saved this long. Only a call
+// closed to new guests uses it (FetchSaved): VK may still take it.
+const keepExpired = 3 * 24 * time.Hour
+
+// saved returns the guest saved under key, even near or past its expiry.
+func (c *Cache) saved(key string) *guest {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.loadLocked()
+	g := c.guests[key]
+	if g == nil {
+		return nil
+	}
+	cp := *g
+	return &cp
+}
+
+// HasGuest tells whether guest n of the call is saved (even past its
+// expiry): FetchSaved can try it.
+func (c *Cache) HasGuest(hash string, n int) bool {
+	return c.saved(savedKey(hash, n)) != nil
+}
+
 func (c *Cache) get(hash string) *guest {
 	if c == nil {
 		return nil
@@ -199,7 +225,7 @@ func (c *Cache) loadLocked() {
 	}
 	now := time.Now().Unix()
 	for h, g := range c.guests {
-		if g == nil || g.Expires <= now {
+		if g == nil || g.Expires <= now-int64(keepExpired/time.Second) {
 			delete(c.guests, h)
 		}
 	}

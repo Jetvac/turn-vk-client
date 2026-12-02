@@ -1448,6 +1448,7 @@ private fun humanError(e: String): String {
         "disabled" in l && "password" in l -> "Пароль отключён в панели."
         "bound to another device" in l -> "Этот пароль привязан к другому устройству."
         "newer connection" in l -> "Это устройство подключилось заново в другом месте."
+        "closed to guests" in l -> "VK больше не пускает гостей в звонок из ссылки (код 960), а сохранённых гостей не осталось. Нужна ссылка с новым звонком VK: её выдаёт владелец сервера в панели."
         "vk call is unavailable" in l || "no usable vk call" in l -> "Звонок VK в ссылке больше не работает. Обновите ссылку в панели."
         "captcha" in l -> "VK попросил проверку, но она не была пройдена."
         else -> e

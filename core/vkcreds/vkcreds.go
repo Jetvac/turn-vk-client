@@ -48,6 +48,11 @@ const (
 	// together do not hit its rate limits.
 	minInterval = 2 * time.Second
 	maxCaptchas = 3
+
+	// codeClosed: "Call requires auth: anonymous calls are disabled". VK
+	// answers getCallPreview so for a call it no longer lets new anonymous
+	// guests into (seen on 2026-12-02).
+	codeClosed = 960
 )
 
 // Creds are TURN credentials of one call.
@@ -58,6 +63,8 @@ type Creds struct {
 	Fetched  time.Time
 	// Expires is when VK stops accepting the credentials (zero: unknown).
 	Expires time.Time
+	// NewGuest: a new guest joined the call to get them.
+	NewGuest bool `json:"-"`
 }
 
 // Fresh reports whether the credentials are still the ones to use for new
@@ -109,6 +116,21 @@ func (e *CallError) Error() string {
 	return fmt.Sprintf("VK call is unavailable: %s (code %d)", e.Message, e.Code)
 }
 
+// ClosedError means VK lets no new anonymous guest into the call. Guests
+// that joined earlier still get credentials (FetchSaved) until VK drops
+// them; a new guest needs another call.
+type ClosedError struct {
+	Code    int
+	Message string
+}
+
+func (e *ClosedError) Error() string {
+	return fmt.Sprintf("VK call is closed to guests: %s (code %d)", e.Message, e.Code)
+}
+
+// ErrNoSavedGuest: FetchSaved has no guest saved for the call.
+var ErrNoSavedGuest = errors.New("no VK guest saved for this call")
+
 // APIError is any other error VK returned.
 type APIError struct {
 	Step    string
@@ -134,6 +156,8 @@ type Client struct {
 	Captcha CaptchaSolver
 	Cache   *Cache
 	Logf    func(format string, args ...any)
+	// Spacing between request sequences (zero: minInterval).
+	Spacing time.Duration
 
 	once sync.Once
 	sem  chan struct{} // one request sequence at a time; see lock
@@ -169,23 +193,12 @@ func (c *Client) Fetch(ctx context.Context, hash string) (*Creds, error) {
 // allocations of one guest (about 16–20), so more sessions than that need
 // more guests; each has its own saved tokens.
 func (c *Client) FetchAs(ctx context.Context, hash string, n int) (*Creds, error) {
-	if err := c.lock(ctx); err != nil {
+	if err := c.begin(ctx); err != nil {
 		return nil, err
 	}
-	defer c.unlock()
-	if wait := minInterval - time.Since(c.last); wait > 0 {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(wait):
-		}
-	}
-	defer func() { c.last = time.Now() }()
+	defer c.end()
 
-	key := hash
-	if n > 0 {
-		key = fmt.Sprintf("%s#%d", hash, n)
-	}
+	key := savedKey(hash, n)
 	g := c.Cache.get(key)
 	if g != nil {
 		cr, err := c.join(ctx, hash, g)
@@ -201,10 +214,85 @@ func (c *Client) FetchAs(ctx context.Context, hash string, n int) (*Creds, error
 	c.logf("VK call %.8s…: joining as new guest %d", hash, n+1)
 	g, err := c.newGuest(ctx, hash)
 	if err != nil {
+		// VK lets no new guest in, but may still take the one saved
+		// earlier, even near or past the expiry of its anonymous token.
+		var ce *ClosedError
+		if old := c.Cache.saved(key); old != nil && errors.As(err, &ce) {
+			c.logf("VK call %.8s…: no new guests, trying guest %d saved earlier", hash, n+1)
+			if cr, jerr := c.joinSaved(ctx, hash, key, old); jerr == nil || c.Cache.saved(key) != nil {
+				return cr, jerr
+			}
+		}
 		return nil, err
 	}
 	c.Cache.put(key, g)
-	return c.join(ctx, hash, g)
+	cr, err := c.join(ctx, hash, g)
+	if cr != nil {
+		cr.NewGuest = true
+	}
+	return cr, err
+}
+
+// FetchSaved is FetchAs with the guest saved earlier as number n only, even
+// near or past its expiry: no new guest joins. For a call VK closed to new
+// guests (ClosedError). A guest VK no longer takes is forgotten, and
+// HasGuest then tells so.
+func (c *Client) FetchSaved(ctx context.Context, hash string, n int) (*Creds, error) {
+	if err := c.begin(ctx); err != nil {
+		return nil, err
+	}
+	defer c.end()
+	key := savedKey(hash, n)
+	g := c.Cache.saved(key)
+	if g == nil {
+		return nil, ErrNoSavedGuest
+	}
+	return c.joinSaved(ctx, hash, key, g)
+}
+
+// joinSaved joins with a saved guest and forgets it if VK refuses it.
+func (c *Client) joinSaved(ctx context.Context, hash, key string, g *guest) (*Creds, error) {
+	cr, err := c.join(ctx, hash, g)
+	var ae *APIError
+	if errors.As(err, &ae) && !ae.RateLimited() {
+		c.logf("VK call %.8s…: the saved guest was refused (%v)", hash, err)
+		c.Cache.put(key, nil)
+	}
+	return cr, err
+}
+
+// begin waits for the client's turn and spaces requests to VK; end
+// releases the turn.
+func (c *Client) begin(ctx context.Context) error {
+	if err := c.lock(ctx); err != nil {
+		return err
+	}
+	gap := c.Spacing
+	if gap == 0 {
+		gap = minInterval
+	}
+	if wait := gap - time.Since(c.last); wait > 0 {
+		select {
+		case <-ctx.Done():
+			c.unlock()
+			return ctx.Err()
+		case <-time.After(wait):
+		}
+	}
+	return nil
+}
+
+func (c *Client) end() {
+	c.last = time.Now()
+	c.unlock()
+}
+
+// savedKey names guest n of a call in the cache.
+func savedKey(hash string, n int) string {
+	if n > 0 {
+		return fmt.Sprintf("%s#%d", hash, n)
+	}
+	return hash
 }
 
 // newGuest joins the call as a new anonymous guest (steps 1–3). These are
@@ -335,6 +423,8 @@ func (c *Client) callsAPI(ctx context.Context, method string, params url.Values)
 		switch {
 		case code == 951 || code == 954 || (code >= 9000 && code <= 9999):
 			return nil, &CallError{Code: code, Message: msg}
+		case code == codeClosed || strings.Contains(strings.ToLower(msg), "anonymous calls are disabled"):
+			return nil, &ClosedError{Code: code, Message: msg}
 		case code != 14:
 			return nil, &APIError{Step: method, Code: code, Message: msg}
 		}

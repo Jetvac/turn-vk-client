@@ -388,8 +388,13 @@ type hashState struct {
 	mu        sync.Mutex
 	dead      error
 	waitUntil time.Time
-	groups    map[int]*credSlot
-	full      map[int32]time.Time // guests that hit VK's allocation limit, when
+	// closed: VK lets no new guest into the call (vkcreds.ClosedError);
+	// the groups use guests saved earlier. closedAt: when a new guest was
+	// last tried (one is tried again every closedRecheck).
+	closed   error
+	closedAt time.Time
+	groups   map[int]*credSlot
+	full     map[int32]time.Time // guests that hit VK's allocation limit, when
 	// start: when this engine began; bases: guests 0..bases-1 are the
 	// groups' own; moved: a base guest an earlier run left busy -> the
 	// guest its groups use instead (startGuest).
@@ -528,7 +533,9 @@ func (e *Engine) start(ctx context.Context, mk TunFactory) error {
 			attempt--
 			continue
 		}
-		if e.isFatal(err) || ctx.Err() != nil || e.ctx.Err() != nil || (attempt >= 4 && !stale(err)) {
+		// A call closed to new guests with no saved guest left: retrying
+		// only asks VK again.
+		if e.isFatal(err) || e.closedStop(err) || ctx.Err() != nil || e.ctx.Err() != nil || (attempt >= 4 && !stale(err)) {
 			return err
 		}
 		e.logf("first session failed (%v), retrying", err)
@@ -625,7 +632,7 @@ func (e *Engine) worker(i int, s *session.Session) {
 				if e.ctx.Err() != nil {
 					return
 				}
-				if e.isFatal(err) {
+				if e.isFatal(err) || e.closedStop(err) {
 					e.fail(err)
 					return
 				}
@@ -648,10 +655,13 @@ func (e *Engine) worker(i int, s *session.Session) {
 					continue
 				}
 				// A wait for VK is logged once, where it starts (the
-				// error that caused it), not by every session that waits.
+				// error that caused it), not by every session that waits;
+				// so is a call closed to new guests (fetchSaved).
 				var we *waitError
 				if !errors.As(err, &we) {
-					e.noteError(fmt.Sprintf("session %d: %v", i, err))
+					if !isClosed(err) {
+						e.noteError(fmt.Sprintf("session %d: %v", i, err))
+					}
 					e.offline.up() // it failed, but not for lack of network
 				}
 				if !sleep(e.ctx, jitter(backoff)) {
@@ -841,7 +851,7 @@ func (e *Engine) creds(ctx context.Context, i int) (*hashState, int, *vkcreds.Cr
 		}
 		last = err
 		var ce *vkcreds.CallError
-		if !errors.As(err, &ce) {
+		if !errors.As(err, &ce) && !isClosed(err) {
 			return nil, 0, nil, err
 		}
 	}
@@ -992,7 +1002,21 @@ func (hs *hashState) fetch(ctx context.Context, e *Engine, g int, cs *credSlot) 
 	if err := hs.blocked(); err != nil {
 		return nil, err
 	}
-	c, err := e.vk.FetchAs(ctx, hs.hash, int(cs.guest.Load()))
+	var c *vkcreds.Creds
+	var err error
+	var cl *vkcreds.ClosedError
+	if hs.savedOnly(int(cs.guest.Load()), time.Now()) {
+		c, err = hs.fetchSaved(ctx, e, g, cs)
+	} else {
+		c, err = e.vk.FetchAs(ctx, hs.hash, int(cs.guest.Load()))
+		switch {
+		case errors.As(err, &cl):
+			hs.noteClosed(e, err)
+			c, err = hs.fetchSaved(ctx, e, g, cs)
+		case err == nil && c.NewGuest:
+			hs.noteOpen(e)
+		}
+	}
 	if err != nil {
 		var ce *vkcreds.CallError
 		var ae *vkcreds.APIError
@@ -1001,6 +1025,10 @@ func (hs *hashState) fetch(ctx context.Context, e *Engine, g int, cs *credSlot) 
 		case errors.As(err, &ce):
 			hs.dead = err
 			e.logf("VK call %s… is unusable: %v", short(hs.hash), err)
+		case errors.As(err, &cl):
+			// No guest saved earlier is left: creds tries another call;
+			// with none, the engine stops once no route is up
+			// (closedStop). No VK request is made until closedRecheck.
 		case errors.Is(err, vkcreds.ErrCaptchaRequired):
 			// While the previous credentials still work, a captcha the
 			// user passed over is not asked again for a while.
@@ -1027,6 +1055,153 @@ func (hs *hashState) fetch(ctx context.Context, e *Engine, g int, cs *credSlot) 
 // again for this long (its allocations expire meanwhile).
 const guestRest = 5 * time.Minute
 
+// closedRecheck: while VK lets no new guest into a call, one new guest is
+// tried this often, in case VK lets them in again.
+const closedRecheck = 15 * time.Minute
+
+// savedOnly tells whether guest x of a group must be a guest saved earlier:
+// VK closed the call to new guests. A group whose guest is not saved tries
+// a new one once per closedRecheck (that fetch claims the try).
+func (hs *hashState) savedOnly(x int, now time.Time) bool {
+	hs.mu.Lock()
+	defer hs.mu.Unlock()
+	if hs.closed == nil {
+		return false
+	}
+	if hs.cache.HasGuest(hs.hash, x) || now.Sub(hs.closedAt) < closedRecheck {
+		return true
+	}
+	hs.closedAt = now
+	return false
+}
+
+// noteClosed: VK refused a new guest into the call.
+func (hs *hashState) noteClosed(e *Engine, err error) {
+	hs.mu.Lock()
+	first := hs.closed == nil
+	hs.closed, hs.closedAt = err, time.Now()
+	hs.mu.Unlock()
+	if first {
+		e.logf("VK call %s… lets no new guests in (%v): using the %d guest(s) saved earlier", short(hs.hash), err, hs.savedGuests())
+	}
+}
+
+// noteOpen: a new guest joined the call.
+func (hs *hashState) noteOpen(e *Engine) {
+	hs.mu.Lock()
+	was := hs.closed != nil
+	hs.closed = nil
+	hs.mu.Unlock()
+	if was {
+		e.logf("VK call %s… lets new guests in again", short(hs.hash))
+	}
+}
+
+func (hs *hashState) closedErr() error {
+	hs.mu.Lock()
+	defer hs.mu.Unlock()
+	if hs.closed != nil {
+		return hs.closed
+	}
+	return &vkcreds.ClosedError{Message: "no new guests"}
+}
+
+// savedGuests counts the call's guests saved earlier.
+func (hs *hashState) savedGuests() int {
+	n := 0
+	for x := 0; x < maxGuests; x++ {
+		if hs.cache.HasGuest(hs.hash, x) {
+			n++
+		}
+	}
+	return n
+}
+
+// fetchSaved gets group g's credentials with a guest saved earlier: its own,
+// or, when that one is not saved or VK refuses it, another (borrow). With
+// none left it returns the call's ClosedError.
+func (hs *hashState) fetchSaved(ctx context.Context, e *Engine, g int, cs *credSlot) (*vkcreds.Creds, error) {
+	for range maxGuests {
+		x := int(cs.guest.Load())
+		if !hs.cache.HasGuest(hs.hash, x) {
+			n, ok := hs.borrow(cs, time.Now())
+			if !ok {
+				e.logf("VK call %s…: no guest saved earlier is left for group %d", short(hs.hash), g+1)
+				return nil, hs.closedErr()
+			}
+			e.logf("VK call %s…: group %d moves to guest %d, saved earlier", short(hs.hash), g+1, n+1)
+			x = n
+		}
+		c, err := e.vk.FetchSaved(ctx, hs.hash, x)
+		if err == nil || hs.cache.HasGuest(hs.hash, x) {
+			return c, err
+		}
+		// VK refused that guest and it was forgotten: try another.
+	}
+	return nil, hs.closedErr()
+}
+
+// borrow moves a group to a saved guest of the call, preferring one with
+// room for another group (perGuest/perCreds groups share a guest) and one
+// that did not hit VK's allocation limit lately.
+func (hs *hashState) borrow(cs *credSlot, now time.Time) (int, bool) {
+	hs.mu.Lock()
+	defer hs.mu.Unlock()
+	groups := map[int32]int{}
+	for _, o := range hs.groups {
+		if o != cs {
+			groups[o.guest.Load()]++
+		}
+	}
+	best, bestScore := int32(-1), 0
+	for x := int32(0); x < maxGuests; x++ {
+		if !hs.cache.HasGuest(hs.hash, int(x)) {
+			continue
+		}
+		score := 1
+		if groups[x] < perGuest/perCreds {
+			score += 2
+		}
+		if now.Sub(hs.full[x]) > guestRest {
+			score++
+		}
+		if score > bestScore {
+			best, bestScore = x, score
+		}
+	}
+	if best < 0 {
+		return 0, false
+	}
+	cs.guest.Store(best)
+	return int(best), true
+}
+
+// isClosed reports a call VK closed to new guests, with no saved guest left.
+func isClosed(err error) bool {
+	var cl *vkcreds.ClosedError
+	return errors.As(err, &cl)
+}
+
+// closedStop tells whether the engine should stop after err: every call is
+// closed to new guests, none of their saved guests is left, no route is up
+// and no group holds credentials that still work.
+func (e *Engine) closedStop(err error) bool {
+	if !isClosed(err) || len(e.b.list()) > 0 {
+		return false
+	}
+	for _, hs := range e.hashes {
+		hs.mu.Lock()
+		for _, cs := range hs.groups {
+			if c := cs.cur.Load(); c != nil && c.Usable(time.Minute) {
+				hs.mu.Unlock()
+				return false
+			}
+		}
+		hs.mu.Unlock()
+	}
+	return true
+}
+
 // nextGuest moves group g to a guest no other group uses and that has
 // not hit VK's limit lately, after VK refused its guest more allocations.
 // c are the refused credentials: a group already moved is left alone.
@@ -1049,7 +1224,8 @@ func (hs *hashState) nextGuest(g int, c *vkcreds.Creds, now time.Time) (int, boo
 	n := int32(-1)
 	for k := int32(1); k < maxGuests; k++ {
 		x := (old + k) % maxGuests
-		if !used[x] && now.Sub(hs.full[x]) > guestRest && !hs.busy(x, now) {
+		// A call closed to new guests: only guests saved earlier.
+		if !used[x] && now.Sub(hs.full[x]) > guestRest && !hs.busy(x, now) && (hs.closed == nil || hs.cache.HasGuest(hs.hash, int(x))) {
 			n = x
 			break
 		}

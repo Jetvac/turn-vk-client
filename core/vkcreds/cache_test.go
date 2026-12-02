@@ -3,6 +3,7 @@ package vkcreds
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -21,6 +22,13 @@ type guestVK struct {
 	calls     map[string]int
 	callToken string
 	rejectOld bool // joinConversationByLink refuses tokens other than callToken
+	closed    bool // getCallPreview lets no new guest in (code 960)
+}
+
+func (f *guestVK) setClosed(v bool) {
+	f.mu.Lock()
+	f.closed = v
+	f.mu.Unlock()
 }
 
 func (f *guestVK) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -31,12 +39,17 @@ func (f *guestVK) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	f.mu.Lock()
 	f.calls[method]++
+	closed := f.closed
 	f.mu.Unlock()
 	var out any
 	switch method {
 	case "auth.getAnonymToken":
 		out = map[string]any{"response": map[string]any{"token": "anon", "expired_at": time.Now().Add(24 * time.Hour).Unix()}}
 	case "messages.getCallPreview":
+		if closed {
+			out = map[string]any{"error": map[string]any{"error_code": 960, "error_msg": "Call requires auth: anonymous calls are disabled"}}
+			break
+		}
 		out = map[string]any{"response": map[string]any{"user_id": 5, "secret": "s"}}
 	case "messages.getAnonymCallToken":
 		out = map[string]any{"response": map[string]any{"token": f.callToken}}
@@ -170,5 +183,76 @@ func TestCredsSaved(t *testing.T) {
 	}
 	if g := (&Cache{Path: old}).get("h"); g == nil || g.Call != "c" {
 		t.Fatal("old cache file not read")
+	}
+}
+
+// A call VK closed to new guests (code 960): guests saved earlier still
+// get credentials, even past their expiry; no new one joins.
+func TestClosedCall(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "vk.json")
+	f := &guestVK{calls: map[string]int{}, callToken: "call1"}
+	c := &Client{HTTP: &http.Client{Transport: f}, Cache: &Cache{Path: path}, Spacing: time.Nanosecond}
+	ctx := context.Background()
+	for n := 0; n < 2; n++ {
+		cr, err := c.FetchAs(ctx, "hash", n)
+		if err != nil || !cr.NewGuest {
+			t.Fatalf("guest %d: %+v %v", n+1, cr, err)
+		}
+	}
+	f.setClosed(true)
+
+	// Guest 1's token has expired: a new guest is refused, the saved one
+	// still joins.
+	g := c.Cache.saved("hash")
+	g.Expires = time.Now().Add(-time.Hour).Unix()
+	c.Cache.put("hash", g)
+	cr, err := c.FetchAs(ctx, "hash", 0)
+	if err != nil || cr.NewGuest {
+		t.Fatalf("expired saved guest: %+v %v", cr, err)
+	}
+	if n := f.count("messages.getCallPreview"); n != 3 {
+		t.Fatalf("getCallPreview %d times, want 3", n)
+	}
+
+	// No guest saved as number 3: the call is closed.
+	_, err = c.FetchAs(ctx, "hash", 2)
+	var ce *ClosedError
+	if !errors.As(err, &ce) || ce.Code != 960 || !strings.Contains(err.Error(), "closed to guests") {
+		t.Fatalf("new guest into a closed call: %v", err)
+	}
+	if c.Cache.HasGuest("hash", 2) {
+		t.Fatal("a refused guest was saved")
+	}
+
+	// FetchSaved asks VK for no new guest.
+	before := f.count("auth.getAnonymToken")
+	if _, err := c.FetchSaved(ctx, "hash", 2); !errors.Is(err, ErrNoSavedGuest) {
+		t.Fatalf("FetchSaved with nothing saved: %v", err)
+	}
+	if cr, err := c.FetchSaved(ctx, "hash", 1); err != nil || cr.NewGuest {
+		t.Fatalf("FetchSaved: %+v %v", cr, err)
+	}
+	if n := f.count("auth.getAnonymToken"); n != before {
+		t.Fatalf("FetchSaved made a new guest")
+	}
+
+	// The expired guest survives a restart; one expired days ago does not.
+	g = c.Cache.saved("hash#1")
+	g.Expires = time.Now().Add(-keepExpired - time.Hour).Unix()
+	c.Cache.put("hash#1", g)
+	again := &Cache{Path: path}
+	if !again.HasGuest("hash", 0) || again.HasGuest("hash", 1) {
+		t.Fatalf("after a restart: guest 1 %v, guest 2 %v", again.HasGuest("hash", 0), again.HasGuest("hash", 1))
+	}
+
+	// VK refuses the saved guest too: it is forgotten.
+	f.mu.Lock()
+	f.rejectOld, f.callToken = true, "call2"
+	f.mu.Unlock()
+	if _, err := c.FetchSaved(ctx, "hash", 0); err == nil {
+		t.Fatal("refused guest joined")
+	}
+	if c.Cache.HasGuest("hash", 0) {
+		t.Fatal("refused guest kept")
 	}
 }
