@@ -58,6 +58,7 @@ func main() {
 	allRoutes := flag.Bool("all-routes", false, "keep every route open (no light tier while traffic is light); on for -download and -upload")
 	upload := flag.Int("upload", 0, "upload this many MB through the tunnel, print the speed and exit")
 	uploadURL := flag.String("upload-url", "https://speed.cloudflare.com/__up", "where -upload sends its data (HTTP POST)")
+	vkLoginFile := flag.String("vk-login-file", "", "file with the Cookie header a browser signed in to VK sends to login.vk.ru (default: $TURNVK_VK_LOGIN); calls are then joined as that account, not as a guest")
 	flag.Parse()
 	log.SetFlags(log.Ltime | log.Lmicroseconds)
 
@@ -91,12 +92,21 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	vkLogin := os.Getenv("TURNVK_VK_LOGIN")
+	if *vkLoginFile != "" {
+		b, err := os.ReadFile(*vkLoginFile)
+		if err != nil {
+			log.Fatalf("vk-login-file: %v", err)
+		}
+		vkLogin = strings.TrimSpace(string(b))
+	}
 	var tnet *netstack.Net
 	e, err := engine.New(engine.Config{
 		Link: l, DeviceID: *devID, Sessions: *sessions, Mode: wrap.ParseMode(*obfs), TURNServer: *turnS,
 		Net:     &netx.Net{DNS: dnsList},
 		Captcha: newCaptchaSolver(),
 		VKCache: vkCacheFile(),
+		VKLogin: vkLogin,
 		// TURNVK_SCORE=off: plain rotation over VK's TURN servers (comparisons).
 		NoRelayScoring: os.Getenv("TURNVK_SCORE") == "off",
 		NoStats:        *noStats,

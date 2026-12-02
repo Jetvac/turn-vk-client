@@ -200,6 +200,10 @@ func (e *Engine) openGate(c int) {
 // limit is how many routes the engine keeps now.
 func (e *Engine) limit() int {
 	n := int(e.target.Load())
+	// A signed-in account: as many routes as its relays take.
+	if c := int(e.acctCap()); c > 0 && c < n {
+		n = c
+	}
 	if c := int(e.idle.cap.Load()); c > 0 && c < n {
 		return c
 	}

@@ -160,6 +160,10 @@ class TunnelService : VpnService(), mobile.Platform {
             runCatching { mobile.Mobile.setNetwork(networkKind(), "") }
             mobile.Mobile.loadLists()
             mobile.Mobile.setStats(store.serverStats, "TurnVK ${BuildConfig.VERSION_NAME} android")
+            // Calls are joined as the signed-in VK account, if any.
+            val vk = store.vkLogin
+            mobile.Mobile.setVKLogin(vk)
+            if (vk.isNotEmpty()) log("аккаунт VK: ${store.vkName}") else if (store.hasVkLogin) log("вход в VK не читается: войдите заново")
             power = store.power
             mobile.Mobile.setPower(power)
             TunnelState.setPower(power)

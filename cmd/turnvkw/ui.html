@@ -309,6 +309,12 @@ select { font: inherit; color: var(--text); background: var(--card2); border: 1p
       <div><b id="otherTitle"></b><span id="otherText"></span></div>
     </div>
 
+    <div class="warn" id="vkNeed" style="align-items:center">
+      <svg class="wi"><use href="#i-warn"/></svg>
+      <div style="flex:1"><b>Нужен вход в VK</b><span>VK больше не пускает в звонки анонимных гостей. Войдите в аккаунт VK, лучше в отдельный, не основной.</span></div>
+      <button class="btn primary" id="vkNeedBtn" style="flex:none">Войти</button>
+    </div>
+
     <div class="warn upd" id="update">
       <svg class="wi"><use href="#i-info"/></svg>
       <div style="flex:1"><b id="updTitle"></b><span id="updText">Обновление скачается с GitHub, TurnVK перезапустится сам.</span></div>
@@ -504,10 +510,21 @@ select { font: inherit; color: var(--text); background: var(--card2); border: 1p
 
   <section id="settings">
     <div class="card">
+      <div class="title">Аккаунт VK</div>
+      <div class="opt" style="display:block">
+        <div class="lbl" id="vkState">Вход не выполнен</div>
+        <div class="hint" id="vkHint"></div>
+        <div class="row" style="margin-top:10px; justify-content:flex-start; gap:10px">
+          <button class="btn primary" id="vkIn">Войти в VK</button>
+          <button class="btn ghost" id="vkOut">Выйти</button>
+        </div>
+      </div>
+    </div>
+    <div class="card">
       <div class="title">Подключение</div>
       <div class="opt" style="display:block">
         <div class="lbl">Маршрутов через VK</div>
-        <div class="hint">Больше маршрутов — выше скорость, но дольше подключение и больше гостей VK.</div>
+        <div class="hint">Больше маршрутов — выше скорость, но дольше подключение. С аккаунтом VK маршрутов не больше 16 на каждый звонок в ссылке: столько VK даёт одному аккаунту.</div>
         <div class="slider"><input type="range" id="sessions" min="4" max="64" step="4"><b id="sessVal">32</b></div>
       </div>
       <div class="opt">
@@ -661,7 +678,8 @@ function humanError(e) {
   if (l.includes('disabled') && l.includes('password')) return 'Пароль отключён в панели.';
   if (l.includes('bound to another device')) return 'Этот пароль привязан к другому устройству.';
   if (l.includes('newer connection')) return 'Это устройство подключилось заново в другом месте.';
-  if (l.includes('closed to guests')) return 'VK больше не пускает гостей в звонок из ссылки (код 960), а сохранённых гостей не осталось. Нужна ссылка с новым звонком VK: её выдаёт владелец сервера в панели.';
+  if (l.includes('vk login is not valid')) return 'VK не принял вход в аккаунт: он устарел, или из аккаунта вышли на сайте VK. Войдите заново: Настройки → Аккаунт VK.';
+  if (l.includes('closed to guests')) return 'VK больше не пускает в звонки анонимных гостей (код 960). Войдите в аккаунт VK: Настройки → Аккаунт VK.';
   if (l.includes('vk call is unavailable') || l.includes('no usable vk call')) return 'Звонок VK в ссылке больше не работает. Обновите ссылку в панели.';
   if (l.includes('captcha')) return 'VK попросил проверку, но она не была пройдена.';
   if (l.includes('wintun') || l.includes('network adapter')) return 'Не удалось создать сетевой адаптер TurnVK: ' + e;
@@ -746,7 +764,22 @@ window.onView = function (v) {
   $('allroutes').checked = !!v.settings.all_routes;
   $('totray').checked = !v.settings.close_quits;
   $('ver').textContent = v.version; $('dev').textContent = v.device;
+  renderVK();
 };
+
+function renderVK() {
+  const signed = !!V.vk;
+  $('vkNeed').style.display = signed ? 'none' : 'flex';
+  $('vkNeedBtn').disabled = $('vkIn').disabled = !!V.vk_busy;
+  $('vkState').textContent = V.vk_busy ? 'Окно входа открыто…' : signed ? 'Вход выполнен: ' + V.vk : 'Вход не выполнен';
+  $('vkHint').textContent = signed
+    ? 'Звонки VK открываются от имени этого аккаунта. Каждому устройству лучше свой аккаунт: VK ограничивает число подключений одного аккаунта. «Выйти» забывает вход в TurnVK; сеанс в самом VK завершается в настройках безопасности VK.'
+    : 'С 2 декабря VK не пускает в звонки анонимных гостей, а TurnVK подключался именно так. Теперь нужен вход в аккаунт VK. Возьмите отдельный аккаунт, не основной: VK видит, кто подключается к звонку, и может его заблокировать. Пароль вводится на странице VK в отдельном окне, TurnVK его не видит и хранит только данные входа, зашифрованные для вашей учётной записи Windows.';
+  $('vkIn').textContent = signed ? 'Сменить аккаунт' : 'Войти в VK';
+  $('vkOut').style.display = signed ? '' : 'none';
+}
+$('vkIn').onclick = $('vkNeedBtn').onclick = () => tvkVKLogin();
+$('vkOut').onclick = () => tvkVKLogout();
 
 function drawChart() {
   const c = $('chart'); if (!c || tab !== 'home' || c.offsetParent === null) return;

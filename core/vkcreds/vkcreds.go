@@ -1,5 +1,6 @@
 // Package vkcreds obtains TURN credentials of a VK call by joining it as an
-// anonymous guest, the way the VK Calls web client does:
+// anonymous guest, the way the VK Calls web client does (or, since VK let
+// no guests in, as a signed-in VK account: account.go):
 //
 //  1. api.vk.me auth.getAnonymToken          → anonymous token
 //  2. api.vk.me messages.getCallPreview      → user_id, secret
@@ -155,6 +156,8 @@ type Client struct {
 	HTTP    *http.Client
 	Captcha CaptchaSolver
 	Cache   *Cache
+	// Account: the signed-in VK account FetchAccount joins calls as.
+	Account *Account
 	Logf    func(format string, args ...any)
 	// Spacing between request sequences (zero: minInterval).
 	Spacing time.Duration
@@ -363,6 +366,12 @@ func (c *Client) join(ctx context.Context, hash string, g *guest) (*Creds, error
 	if err != nil {
 		return nil, err
 	}
+	return turnCreds(r)
+}
+
+// turnCreds reads the turn_server of vchat.joinConversationByLink.
+func turnCreds(r map[string]any) (*Creds, error) {
+	var err error
 	cr := &Creds{Fetched: time.Now()}
 	if cr.Username, err = str(r, "turn_server", "username"); err != nil {
 		return nil, fmt.Errorf("OK joinConversationByLink: %w", err)
@@ -408,9 +417,15 @@ func ParseTURNURLs(urls []any) []string {
 // callsAPI calls an api.vk.me method, showing captchas to the user.
 func (c *Client) callsAPI(ctx context.Context, method string, params url.Values) (map[string]any, error) {
 	params.Set("v", callsAPIVersion)
+	return c.vkAPI(ctx, callsAPIHost, method, params, nil)
+}
+
+// vkAPI calls a VK API method at host (with an account's login when acct
+// is set), showing captchas to the user.
+func (c *Client) vkAPI(ctx context.Context, host, method string, params url.Values, acct *login) (map[string]any, error) {
 	params.Set("lang", "en")
 	for attempt := 0; ; attempt++ {
-		r, err := c.post(ctx, callsAPIHost+method, params)
+		r, err := c.post(ctx, host+method, params, acct)
 		if err != nil {
 			return nil, err
 		}
@@ -462,10 +477,15 @@ func parseCaptcha(e map[string]any) Captcha {
 }
 
 func (c *Client) okAPI(ctx context.Context, method string, params url.Values) (map[string]any, error) {
+	return c.okAt(ctx, okAPI, okAppKey, method, params)
+}
+
+// okAt calls an OK method at endpoint with the application key appKey.
+func (c *Client) okAt(ctx context.Context, endpoint, appKey, method string, params url.Values) (map[string]any, error) {
 	params.Set("method", method)
 	params.Set("format", "JSON")
-	params.Set("application_key", okAppKey)
-	r, err := c.post(ctx, okAPI, params)
+	params.Set("application_key", appKey)
+	r, err := c.post(ctx, endpoint, params, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -476,7 +496,10 @@ func (c *Client) okAPI(ctx context.Context, method string, params url.Values) (m
 	return r, nil
 }
 
-func (c *Client) post(ctx context.Context, endpoint string, params url.Values) (map[string]any, error) {
+// post sends a form to endpoint. With acct, a request to VK's own login
+// and API hosts carries the account's login: its cookies and, once VK
+// issued one, its access token. No other host ever gets them.
+func (c *Client) post(ctx context.Context, endpoint string, params url.Values, acct *login) (map[string]any, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(params.Encode()))
 	if err != nil {
 		return nil, err
@@ -486,6 +509,15 @@ func (c *Client) post(ctx context.Context, endpoint string, params url.Values) (
 	req.Header.Set("Accept", "*/*")
 	req.Header.Set("Origin", "https://vk.ru")
 	req.Header.Set("Referer", "https://vk.ru/")
+	if acct != nil {
+		if !loginHost(req.URL) {
+			return nil, fmt.Errorf("VK login: refusing to send it to %s", req.URL.Host)
+		}
+		req.Header.Set("Cookie", acct.cookie)
+		if acct.token != "" {
+			req.Header.Set("Authorization", "Bearer "+acct.token)
+		}
+	}
 	hc := c.HTTP
 	if hc == nil {
 		hc = http.DefaultClient

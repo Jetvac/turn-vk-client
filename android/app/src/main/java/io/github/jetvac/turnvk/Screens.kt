@@ -503,6 +503,13 @@ private fun HomeTab(
     val updState by Updater.state.collectAsState()
     val scope = rememberCoroutineScope()
     LaunchedEffect(Unit) { Updater.check() }
+    // Re-read after the VK login page closes.
+    var resumes by remember { mutableIntStateOf(0) }
+    LifecycleResumeEffect(Unit) {
+        resumes++
+        onPauseOrDispose { }
+    }
+    val vkSigned = remember(revision, resumes) { store.hasVkLogin }
 
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 6.dp),
@@ -529,6 +536,15 @@ private fun HomeTab(
                 text = if (s.state == "connected") "VPN работает. Пройдите проверку, чтобы он и дальше переподключался без перебоев." else "Подключение ждёт, пока вы подтвердите, что вы не робот.",
                 action = if (captcha != null) "Пройти" else null,
                 onAction = { ctx.startActivity(Intent(ctx, CaptchaActivity::class.java)) },
+            )
+        }
+
+        if (!vkSigned) {
+            Banner(
+                title = "Нужен вход в VK",
+                text = "VK больше не пускает в звонки анонимных гостей. Войдите в аккаунт VK, лучше в отдельный, не основной.",
+                action = "Войти",
+                onAction = { ctx.startActivity(Intent(ctx, VkLoginActivity::class.java)) },
             )
         }
 
@@ -1043,12 +1059,14 @@ private fun SettingsTab(store: Store, revision: Int, refresh: () -> Unit, active
     ) {
         if (active) Note("Изменения применятся при следующем подключении.")
 
+        VkAccountPanel(store, resumes, refresh)
+
         Panel {
             Column {
                 SectionTitle("Подключение", Modifier.padding(bottom = 10.dp))
                 Text("Маршрутов через VK", fontWeight = FontWeight.SemiBold)
                 Text(
-                    "VK пропускает по каждому маршруту около 1,5 Мбит/с: больше маршрутов — выше скорость и устойчивость. 16 маршрутов — около 25 Мбит/с, 32 — около 45. Больше 16 маршрутов VK даёт одному гостю звонка, поэтому дальше нужен второй гость, а с ним иногда ещё одна проверка VK в сутки.",
+                    "VK пропускает по каждому маршруту около 1,5 Мбит/с: больше маршрутов — выше скорость и устойчивость. 16 маршрутов — около 25 Мбит/с, 32 — около 45. С аккаунтом VK маршрутов не больше 16 на каждый звонок в ссылке: столько VK даёт одному аккаунту.",
                     fontSize = 12.5.sp, color = pal.muted, lineHeight = 17.sp,
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1164,6 +1182,61 @@ private fun SettingsTab(store: Store, revision: Int, refresh: () -> Unit, active
         }
         UpdatePanel()
         Spacer(Modifier.height(8.dp))
+    }
+}
+
+/** The VK account calls are joined as: sign in, switch, sign out. */
+@Composable
+private fun VkAccountPanel(store: Store, resumes: Int, refresh: () -> Unit) {
+    val ctx = LocalContext.current
+    var signed by remember(resumes) { mutableStateOf(store.hasVkLogin) }
+    val name = remember(resumes, signed) { store.vkName }
+    var confirmOut by remember { mutableStateOf(false) }
+    val login = { ctx.startActivity(Intent(ctx, VkLoginActivity::class.java)) }
+    Panel {
+        Column {
+            SectionTitle("Аккаунт VK", Modifier.padding(bottom = 10.dp))
+            if (!signed) {
+                Text("Вход не выполнен", fontWeight = FontWeight.SemiBold)
+                Text(
+                    "С 2 декабря VK не пускает в звонки анонимных гостей, а TurnVK подключался именно так. Теперь нужен вход в аккаунт VK. " +
+                        "Возьмите отдельный аккаунт, не основной: VK видит, кто подключается к звонку, и может его заблокировать. " +
+                        "Пароль вводится на странице VK, TurnVK его не видит и хранит только данные входа, в зашифрованном виде.",
+                    fontSize = 12.5.sp, color = pal.muted, lineHeight = 17.sp,
+                )
+                Spacer(Modifier.height(10.dp))
+                Button(onClick = login) { Text("Войти в VK") }
+            } else {
+                Text("Вход выполнен: ${name.ifEmpty { "аккаунт VK" }}", fontWeight = FontWeight.SemiBold)
+                Text(
+                    "Звонки VK открываются от имени этого аккаунта. Каждому устройству лучше свой аккаунт: VK ограничивает число подключений одного аккаунта.",
+                    fontSize = 12.5.sp, color = pal.muted, lineHeight = 17.sp,
+                )
+                Spacer(Modifier.height(10.dp))
+                Row {
+                    OutlinedButton(onClick = login) { Text("Сменить") }
+                    Spacer(Modifier.width(10.dp))
+                    OutlinedButton(onClick = { confirmOut = true }) { Text("Выйти") }
+                }
+            }
+        }
+    }
+    if (confirmOut) {
+        AlertDialog(
+            onDismissRequest = { confirmOut = false },
+            title = { Text("Выйти из аккаунта VK?") },
+            text = { Text("TurnVK забудет вход и без него не подключится. Сеанс в самом VK останется: завершить его можно в настройках безопасности VK.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmOut = false
+                    store.clearVkLogin()
+                    VkLoginActivity.clearWeb()
+                    signed = false
+                    refresh()
+                }) { Text("Выйти", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmOut = false }) { Text("Отмена") } },
+        )
     }
 }
 
@@ -1448,7 +1521,8 @@ private fun humanError(e: String): String {
         "disabled" in l && "password" in l -> "Пароль отключён в панели."
         "bound to another device" in l -> "Этот пароль привязан к другому устройству."
         "newer connection" in l -> "Это устройство подключилось заново в другом месте."
-        "closed to guests" in l -> "VK больше не пускает гостей в звонок из ссылки (код 960), а сохранённых гостей не осталось. Нужна ссылка с новым звонком VK: её выдаёт владелец сервера в панели."
+        "vk login is not valid" in l -> "VK не принял вход в аккаунт: он устарел, или из аккаунта вышли на сайте VK. Войдите заново: Настройки → Аккаунт VK."
+        "closed to guests" in l -> "VK больше не пускает в звонки анонимных гостей (код 960). Войдите в аккаунт VK: Настройки → Аккаунт VK."
         "vk call is unavailable" in l || "no usable vk call" in l -> "Звонок VK в ссылке больше не работает. Обновите ссылку в панели."
         "captcha" in l -> "VK попросил проверку, но она не была пройдена."
         else -> e

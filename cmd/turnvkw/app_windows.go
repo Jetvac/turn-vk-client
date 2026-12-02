@@ -61,16 +61,25 @@ type settings struct {
 	TrayTold bool `json:"tray_told"`
 	// Split: which programs go through the VPN (split tunneling).
 	Split split.Rules `json:"split"`
+	// VKLogin: the signed-in VK account's cookies for login.vk.ru, sealed
+	// for this Windows user (vklogin_windows.go); VKName: its name. Never
+	// sent to the page.
+	VKLogin string `json:"vk_login,omitempty"`
+	VKName  string `json:"vk_name,omitempty"`
 }
 
 // view is what the page shows; it gets a new copy on every change.
 type view struct {
-	Settings settings       `json:"settings"`
-	Running  bool           `json:"running"`
-	Status   *engine.Status `json:"status"`
-	Error    string         `json:"error"`
-	Device   string         `json:"device"`
-	Version  string         `json:"version"`
+	Settings settings `json:"settings"`
+	Running  bool     `json:"running"`
+	// VK: the signed-in VK account's name ("": none); VKBusy: its login
+	// window is open.
+	VK      string         `json:"vk"`
+	VKBusy  bool           `json:"vk_busy"`
+	Status  *engine.Status `json:"status"`
+	Error   string         `json:"error"`
+	Device  string         `json:"device"`
+	Version string         `json:"version"`
 	// OtherVPN names another VPN adapter that takes the internet traffic.
 	OtherVPN string `json:"other_vpn"`
 	// Health: the check after connecting found that the internet does
@@ -121,6 +130,8 @@ type app struct {
 	lists  listsState
 	// The physical network while connected (split rules by network).
 	netKind, netName string
+	// vkBusy: the VK login window is open.
+	vkBusy bool
 }
 
 // lastConn is what a report shows of a connection that has ended.
@@ -266,6 +277,14 @@ func (a *app) eval(fn string, args ...any) {
 func (a *app) snapshot() view {
 	v := view{Settings: a.s, Running: a.eng != nil, Error: a.lastErr, Device: a.devID, Version: version, OtherVPN: winvpn.OtherVPN(), Health: a.health, Update: a.update}
 	v.Settings.Profiles = append([]profile(nil), a.s.Profiles...)
+	v.Settings.VKLogin, v.Settings.VKName = "", ""
+	if a.s.VKLogin != "" {
+		v.VK = a.s.VKName
+		if v.VK == "" {
+			v.VK = "аккаунт VK"
+		}
+	}
+	v.VKBusy = a.vkBusy
 	v.Lists = a.listsView()
 	v.Mode = split.ModeOf(a.s.Split)
 	v.Notes = split.CheckRules(a.s.Split)
@@ -551,6 +570,8 @@ func (a *app) bind(w webview2.WebView) {
 			go showFile(path)
 		}
 	}))
+	must(w.Bind("tvkVKLogin", func() { go a.vkSignIn() }))
+	must(w.Bind("tvkVKLogout", a.vkSignOut))
 	must(w.Bind("tvkConnect", func() error { return a.connect() }))
 	must(w.Bind("tvkDisconnect", func() { a.disconnect() }))
 }
@@ -726,11 +747,21 @@ func (a *app) connect() error {
 	// The router of this connection, for the statistics (not a.router:
 	// the engine reports while a.mu may be held).
 	var rtNow atomic.Pointer[split.Router]
+	// Calls are joined as the signed-in VK account, if any.
+	vkLogin, lerr := openLogin(a.s.VKLogin)
+	vkNote := ""
+	switch {
+	case lerr != nil:
+		vkNote = "; VK login: " + lerr.Error() + ", sign in again"
+	case vkLogin != "":
+		vkNote = "; VK account: " + a.s.VKName
+	}
 	e, err = engine.New(engine.Config{
 		Link: l, DeviceID: a.devID, Sessions: a.s.Sessions, Mode: wrap.ParseMode(a.s.Obfs),
 		Net:       &netx.Net{DNS: netx.DefaultDNS, Protect: v.Protect},
 		Captcha:   a.captcha,
 		VKCache:   a.vkCache,
+		VKLogin:   vkLogin,
 		Logf:      a.logf,
 		NoStats:   a.s.NoStats,
 		AllRoutes: a.s.AllRoutes,
@@ -763,7 +794,7 @@ func (a *app) connect() error {
 	a.eng, a.vpn, a.cancel, a.lastErr = e, v, cancel, ""
 	a.stopped = make(chan struct{})
 	stopped := a.stopped
-	note = fmt.Sprintf("connecting to %s (%s), %d routes", p.Name, l.Host, a.s.Sessions)
+	note = fmt.Sprintf("connecting to %s (%s), %d routes", p.Name, l.Host, a.s.Sessions) + vkNote
 	a.health = ""
 	a.netKind, a.netName = v.Network()
 	rules, _ := a.effective()
@@ -940,4 +971,54 @@ func (a *app) networkChanged(v *winvpn.VPN) {
 		}
 		a.push()
 	}
+}
+
+// vkSignIn opens the VK login window and keeps the login once the user
+// signed in (vklogin_windows.go).
+func (a *app) vkSignIn() {
+	a.mu.Lock()
+	if a.vkBusy {
+		a.mu.Unlock()
+		return
+	}
+	a.vkBusy = true
+	a.mu.Unlock()
+	a.push()
+	defer func() {
+		a.mu.Lock()
+		a.vkBusy = false
+		a.mu.Unlock()
+		a.push()
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	defer cancel()
+	cookie, name, err := vkLogin(ctx, a.logf)
+	if err != nil {
+		a.logf("VK login: %v", err)
+		return
+	}
+	sealed, err := sealLogin(cookie)
+	if err != nil {
+		a.logf("VK login: could not save it: %v", err)
+		return
+	}
+	a.mu.Lock()
+	a.s.VKLogin, a.s.VKName = sealed, name
+	a.save()
+	a.mu.Unlock()
+	a.logf("VK: signed in as %s; the next connection uses the account", name)
+}
+
+// vkSignOut forgets the VK login (VK's own session stays: it ends in VK's
+// security settings).
+func (a *app) vkSignOut() {
+	a.mu.Lock()
+	a.s.VKLogin, a.s.VKName = "", ""
+	a.save()
+	a.mu.Unlock()
+	if dir, err := os.UserCacheDir(); err == nil {
+		_ = os.RemoveAll(filepath.Join(dir, "TurnVK", "vk-login"))
+	}
+	a.logf("VK: signed out")
+	a.push()
 }

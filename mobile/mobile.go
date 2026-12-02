@@ -10,10 +10,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/netip"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.zx2c4.com/wireguard/tun"
 
@@ -23,6 +25,7 @@ import (
 	"github.com/Jetvac/turn-vk-client/core/engine"
 	"github.com/Jetvac/turn-vk-client/core/link"
 	"github.com/Jetvac/turn-vk-client/core/netx"
+	"github.com/Jetvac/turn-vk-client/core/vkcreds"
 	"github.com/Jetvac/turn-vk-client/core/wrap"
 )
 
@@ -65,7 +68,31 @@ var (
 	noStats bool
 	client  string
 	power   = engine.PowerBalanced
+	vkLogin string
 )
+
+// SetVKLogin sets the VK account signed in on the phone for the next
+// Start: the Cookie header VK's login page left for login.vk.ru. With
+// one, calls are joined as that account; "" joins them as an anonymous
+// guest.
+func SetVKLogin(cookie string) {
+	mu.Lock()
+	vkLogin = strings.TrimSpace(cookie)
+	mu.Unlock()
+}
+
+// CheckVKLogin tells whether cookie is a signed-in VK session and returns
+// the account's name to show. The error says why not; VK refusing the
+// login reads "VK login is not valid: …".
+func CheckVKLogin(cookie string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	n := &netx.Net{DNS: netx.DefaultDNS}
+	hc := &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{
+		DialContext: n.Dialer().DialContext, ForceAttemptHTTP2: true, TLSHandshakeTimeout: 10 * time.Second,
+	}}
+	return vkcreds.Check(ctx, hc, cookie)
+}
 
 // SetPower sets the power mode for the next Start: "saver", "balanced"
 // (the default) or "always" (engine.Power*).
@@ -139,6 +166,7 @@ func Start(rawLink, deviceID string, sessions int, obfs string, p Platform) erro
 		},
 		Captcha:  captcha,
 		VKCache:  vkCache,
+		VKLogin:  vkLogin,
 		NoStats:  noStats,
 		Client:   client,
 		Logf:     func(f string, a ...any) { p.Log(fmt.Sprintf(f, a...)) },

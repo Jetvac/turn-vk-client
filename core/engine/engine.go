@@ -44,6 +44,10 @@ type Config struct {
 	// VKCache is the file that keeps VK guest tokens between runs, so that
 	// a restart does not bring up a captcha ("" keeps them in memory).
 	VKCache string
+	// VKLogin: the Cookie header of a VK account signed in on the device.
+	// Set, the engine joins calls as that account (account.go), not as
+	// anonymous guests.
+	VKLogin string
 	// NoRelayScoring keeps the plain rotation over VK's TURN servers
 	// (for comparisons; see relays.go).
 	NoRelayScoring bool
@@ -211,6 +215,11 @@ type Engine struct {
 
 	hashes  []*hashState
 	workers sync.WaitGroup
+
+	// account: calls are joined as a signed-in VK account (account.go);
+	// acct: its routes per relay.
+	account bool
+	acct    acctRelays
 
 	mu        sync.Mutex
 	state     string
@@ -384,10 +393,15 @@ func (e *Engine) whenAnswered(list []*session.Session, woke int64, within time.D
 type hashState struct {
 	hash  string
 	cache *vkcreds.Cache // saved credentials of the groups
+	// acct names the signed-in account (account mode) in saved credentials.
+	acct string
 
 	mu        sync.Mutex
 	dead      error
 	waitUntil time.Time
+	// login: VK refused the account's login (account mode); new routes get
+	// it until waitUntil.
+	login error
 	// closed: VK lets no new guest into the call (vkcreds.ClosedError);
 	// the groups use guests saved earlier. closedAt: when a new guest was
 	// last tried (one is tried again every closedRecheck).
@@ -468,11 +482,17 @@ func New(cfg Config) (*Engine, error) {
 		Cache:   &vkcreds.Cache{Path: cfg.VKCache},
 		Logf:    e.logf,
 	}
+	acct := ""
+	if cfg.VKLogin != "" {
+		e.account = true
+		e.vk.Account = &vkcreds.Account{Cookie: cfg.VKLogin}
+		acct = e.vk.Account.Key()
+	}
 	// Groups start on guests 0..bases-1 of each call (startGuest).
 	perHash := (cfg.Sessions + len(cfg.Link.Hashes) - 1) / max(1, len(cfg.Link.Hashes))
 	bases := int32((perHash + perGuest - 1) / perGuest)
 	for _, h := range cfg.Link.Hashes {
-		e.hashes = append(e.hashes, &hashState{hash: h, cache: e.vk.Cache, start: time.Now(), bases: bases})
+		e.hashes = append(e.hashes, &hashState{hash: h, cache: e.vk.Cache, acct: acct, start: time.Now(), bases: bases})
 	}
 	if len(e.hashes) == 0 {
 		return nil, errors.New("no VK call in the link")
@@ -499,6 +519,9 @@ func (e *Engine) logf(format string, args ...any) {
 func (e *Engine) Start(ctx context.Context, mk TunFactory) error {
 	e.ctx, e.stop = context.WithCancel(context.Background())
 	e.setState(StateConnecting, "")
+	if e.account {
+		e.logf("VK: calls are joined as the signed-in account, at most %d routes per TURN server", acctPerRelay)
+	}
 	err := e.start(ctx, mk)
 	if err != nil {
 		e.fail(err)
@@ -535,7 +558,7 @@ func (e *Engine) start(ctx context.Context, mk TunFactory) error {
 		}
 		// A call closed to new guests with no saved guest left: retrying
 		// only asks VK again.
-		if e.isFatal(err) || e.closedStop(err) || ctx.Err() != nil || e.ctx.Err() != nil || (attempt >= 4 && !stale(err)) {
+		if e.isFatal(err) || e.closedStop(err) || isLogin(err) || ctx.Err() != nil || e.ctx.Err() != nil || (attempt >= 4 && !stale(err)) {
 			return err
 		}
 		e.logf("first session failed (%v), retrying", err)
@@ -632,7 +655,7 @@ func (e *Engine) worker(i int, s *session.Session) {
 				if e.ctx.Err() != nil {
 					return
 				}
-				if e.isFatal(err) || e.closedStop(err) {
+				if e.isFatal(err) || e.closedStop(err) || e.loginStop(err) {
 					e.fail(err)
 					return
 				}
@@ -659,7 +682,7 @@ func (e *Engine) worker(i int, s *session.Session) {
 				// so is a call closed to new guests (fetchSaved).
 				var we *waitError
 				if !errors.As(err, &we) {
-					if !isClosed(err) {
+					if !isClosed(err) && !isLogin(err) {
 						e.noteError(fmt.Sprintf("session %d: %v", i, err))
 					}
 					e.offline.up() // it failed, but not for lack of network
@@ -776,6 +799,16 @@ func (e *Engine) dial(ctx context.Context, i, shift int) (*session.Session, erro
 				e.logf("%s", line)
 			}
 		}
+		if e.account {
+			// One account: at most acctPerRelay routes on a relay.
+			e.acct.note(creds.Servers)
+			sv, done := e.acct.take(creds.Servers, server, e.b.list(), time.Now())
+			defer done()
+			if sv == "" {
+				return nil, &waitError{30 * time.Second}
+			}
+			server = sv
+		}
 	}
 	mode := e.mode.Load()
 	p := session.Params{
@@ -810,6 +843,18 @@ func (e *Engine) dial(ctx context.Context, i, shift int) (*session.Session, erro
 	}
 	var te *session.TURNError
 	switch {
+	case errors.As(err, &te) && te.QuotaReached() && e.account:
+		now := time.Now()
+		e.quotaAt.Store(now.UnixNano())
+		if server != e.cfg.TURNServer {
+			e.acct.refused(server, now)
+		}
+		if e.acct.room(creds.Servers, "", e.b.list(), now) {
+			e.logf("TURN server %s refuses the VK account more allocations: new routes go to the others for %s", server, acctRest)
+		} else if wait, first := hs.quotaBackoff(g, now); first {
+			e.logf("VK refuses the account more TURN allocations: new routes wait %s", wait.Round(time.Second))
+			e.lowerTarget(now)
+		}
 	case errors.As(err, &te) && te.QuotaReached():
 		now := time.Now()
 		e.quotaAt.Store(now.UnixNano())
@@ -843,6 +888,9 @@ func (e *Engine) creds(ctx context.Context, i int) (*hashState, int, *vkcreds.Cr
 	var last error
 	n := len(e.hashes)
 	g := (i / n) / perCreds
+	if e.account {
+		g = 0 // one account: one set of credentials per call
+	}
 	for k := 0; k < n; k++ {
 		hs := e.hashes[(i+k)%n]
 		c, err := hs.get(ctx, e, g)
@@ -954,6 +1002,9 @@ func (hs *hashState) blocked() error {
 		return hs.dead
 	}
 	if wait := time.Until(hs.waitUntil); wait > 0 {
+		if hs.login != nil {
+			return hs.login
+		}
 		return &waitError{wait}
 	}
 	return nil
@@ -1005,7 +1056,9 @@ func (hs *hashState) fetch(ctx context.Context, e *Engine, g int, cs *credSlot) 
 	var c *vkcreds.Creds
 	var err error
 	var cl *vkcreds.ClosedError
-	if hs.savedOnly(int(cs.guest.Load()), time.Now()) {
+	if e.account {
+		c, err = e.vk.FetchAccount(ctx, hs.hash)
+	} else if hs.savedOnly(int(cs.guest.Load()), time.Now()) {
 		c, err = hs.fetchSaved(ctx, e, g, cs)
 	} else {
 		c, err = e.vk.FetchAs(ctx, hs.hash, int(cs.guest.Load()))
@@ -1022,6 +1075,12 @@ func (hs *hashState) fetch(ctx context.Context, e *Engine, g int, cs *credSlot) 
 		var ae *vkcreds.APIError
 		hs.mu.Lock()
 		switch {
+		case isLogin(err):
+			// The account's login no longer works: the user signs in
+			// again (the run ends once no route is up, loginStop).
+			hs.login = err
+			hs.waitUntil = time.Now().Add(loginWait)
+			e.logf("VK call %s…: %v", short(hs.hash), err)
 		case errors.As(err, &ce):
 			hs.dead = err
 			e.logf("VK call %s… is unusable: %v", short(hs.hash), err)
@@ -1039,12 +1098,21 @@ func (hs *hashState) fetch(ctx context.Context, e *Engine, g int, cs *credSlot) 
 			hs.waitUntil = time.Now().Add(wait)
 		case errors.As(err, &ae) && ae.RateLimited():
 			hs.waitUntil = time.Now().Add(30 * time.Second)
+		case e.account:
+			// A signed-in account asks VK less often: VK sees who asks.
+			hs.waitUntil = time.Now().Add(30 * time.Second)
+			if errors.As(err, &ae) {
+				e.logf("VK call %s…: %v", short(hs.hash), err)
+			}
 		default:
 			hs.waitUntil = time.Now().Add(5 * time.Second)
 		}
 		hs.mu.Unlock()
 		return nil, err
 	}
+	hs.mu.Lock()
+	hs.login = nil
+	hs.mu.Unlock()
 	e.logf("VK call %s… group %d: TURN credentials, %d server(s)", short(hs.hash), g+1, len(c.Servers))
 	cs.cur.Store(c)
 	hs.cache.PutCreds(hs.credsKey(g, cs), c)
@@ -1269,6 +1337,10 @@ func (e *Engine) lowerTarget(now time.Time) {
 	}
 	t := e.target.Load()
 	floor := int32(max(1, e.cfg.Sessions/2))
+	if c := e.acctCap(); c > 0 && c < t {
+		// A signed-in account: from the routes its relays take.
+		t, floor = c, max(1, c/2)
+	}
 	last := e.targetAt.Load()
 	if t <= floor || (!afterRaise && now.UnixNano()-last < int64(quotaWait)) || !e.targetAt.CompareAndSwap(last, now.UnixNano()) {
 		return
@@ -1309,8 +1381,12 @@ func (hs *hashState) invalidate(g int, c *vkcreds.Creds) {
 	}
 }
 
-// credsKey names group g's saved credentials: the call, its guest, the group.
+// credsKey names group g's saved credentials: the call, its guest (or the
+// signed-in account), the group.
 func (hs *hashState) credsKey(g int, cs *credSlot) string {
+	if hs.acct != "" {
+		return fmt.Sprintf("%s@%s/%d", hs.hash, hs.acct, g)
+	}
 	return fmt.Sprintf("%s#%d/%d", hs.hash, cs.guest.Load(), g)
 }
 
@@ -1377,7 +1453,8 @@ func (e *Engine) watchdog() {
 		judged := !e.cfg.NoRelayScoring && e.relays.tick(list, now)
 		e.b.setLoss(list, e.relays.losses())
 		if judged && e.mayMove(now) {
-			if s := e.relays.moveOne(list); s != nil {
+			// One account: a route moves only to a relay with room.
+			if s := e.relays.moveOne(list); s != nil && (!e.account || e.acct.spare(s.Server, list, now)) {
 				e.movedAt.Store(now.UnixNano())
 				e.logf("route %d: TURN server %s %s, moving the route to a better one", s.ID, s.Server, e.relays.why(s.Server))
 				s.Close()
@@ -1810,7 +1887,11 @@ func (e *Engine) Status() Status {
 	list := e.b.list()
 	// Routes opened before VK refused more keep running: the target
 	// limits new ones, so it is never shown below the routes there are.
-	st := Status{Sessions: len(list), Target: max(int(e.target.Load()), len(list)), RxBytes: e.rxClosed.Load(), TxBytes: e.txClosed.Load(), Reconnects: e.reconnect.Load()}
+	target := e.target.Load()
+	if c := e.acctCap(); c > 0 && c < target {
+		target = c
+	}
+	st := Status{Sessions: len(list), Target: max(int(target), len(list)), RxBytes: e.rxClosed.Load(), TxBytes: e.txClosed.Load(), Reconnects: e.reconnect.Load()}
 	for _, s := range list {
 		st.RxBytes += s.RxBytes.Load()
 		st.TxBytes += s.TxBytes.Load()

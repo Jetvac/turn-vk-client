@@ -56,6 +56,12 @@
             android:excludeFromRecents="true"
             android:launchMode="singleTop" />
 
+        <activity
+            android:name=".VkLoginActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:windowSoftInputMode="adjustResize" />
+
         <service
             android:name=".TunnelService"
             android:exported="false"

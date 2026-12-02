@@ -109,6 +109,30 @@ class Store(ctx: Context) {
             p.edit().putBoolean("lists_wifi_only", v).apply()
         }
 
+    /**
+     * The VK account signed in on the phone: the Cookie header VK's login
+     * page left for login.vk.ru, kept encrypted with a key in the Android
+     * Keystore ([Secret]); "" when none (or it can no longer be read).
+     */
+    val vkLogin: String
+        get() = p.getString("vk_login", null)?.let { Secret.open(it) }.orEmpty()
+
+    /** The signed-in account's name, to show. */
+    val vkName: String
+        get() = p.getString("vk_name", "").orEmpty()
+
+    val hasVkLogin: Boolean
+        get() = p.contains("vk_login")
+
+    /** Saves a login (throws if the Keystore fails: nothing is saved then). */
+    fun setVkLogin(cookie: String, name: String) {
+        p.edit().putString("vk_login", Secret.seal(cookie)).putString("vk_name", name).apply()
+    }
+
+    fun clearVkLogin() {
+        p.edit().remove("vk_login").remove("vk_name").apply()
+    }
+
     /** Send the server statistics of the connection (on by default). */
     var serverStats: Boolean
         get() = p.getBoolean("server_stats", true)
