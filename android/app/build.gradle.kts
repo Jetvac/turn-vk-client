@@ -12,8 +12,8 @@ android {
         applicationId = "io.github.jetvac.turnvk"
         minSdk = 24
         targetSdk = 35
-        versionCode = 27
-        versionName = "0.10.0"
+        versionCode = 28
+        versionName = "0.10.1"
     }
 
     // The release key comes from the environment (CI: repository secrets).

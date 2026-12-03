@@ -682,6 +682,7 @@ function humanError(e) {
   if (l.includes('closed to guests')) return 'VK больше не пускает в звонки анонимных гостей (код 960). Войдите в аккаунт VK: Настройки → Аккаунт VK.';
   if (l.includes('vk call is unavailable') || l.includes('no usable vk call')) return 'Звонок VK в ссылке больше не работает. Обновите ссылку в панели.';
   if (l.includes('captcha')) return 'VK попросил проверку, но она не была пройдена.';
+  if (l.includes('network adapter') && (l.includes('spare adapters') || l.includes('cannot find the file'))) return 'Windows не даёт создать сетевой адаптер TurnVK (так бывает после отключения). Перезагрузите компьютер: Пуск → Перезагрузка, не «Завершение работы».';
   if (l.includes('wintun') || l.includes('network adapter')) return 'Не удалось создать сетевой адаптер TurnVK: ' + e;
   if (l.includes('no network connection')) return 'Нет подключения к интернету.';
   return e;

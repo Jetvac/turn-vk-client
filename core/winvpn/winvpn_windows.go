@@ -25,9 +25,21 @@ import (
 // AdapterName is the network adapter's name in Windows.
 const AdapterName = "TurnVK"
 
-// A fixed GUID: Windows keeps one network profile for the adapter instead of
-// creating "TurnVK 2", "TurnVK 3"... on every connection.
-var adapterGUID = windows.GUID{Data1: 0x7d3a1c55, Data2: 0x5b0e, Data3: 0x4f6a, Data4: [8]byte{0x9b, 0x21, 0x74, 0x76, 0x6b, 0x77, 0x64, 0x74}}
+// Fixed GUIDs: Windows keeps one network profile for the adapter instead of
+// creating "TurnVK 2", "TurnVK 3"... on every connection. The first is the
+// adapter's own; the others are spares. Windows sometimes refuses to start a
+// new adapter with the GUID of one it has just removed (device problem 31,
+// "The system cannot find the file specified"), and keeps refusing until it
+// restarts: then Open takes the next GUID.
+var adapterGUIDs = []windows.GUID{
+	{Data1: 0x7d3a1c55, Data2: 0x5b0e, Data3: 0x4f6a, Data4: [8]byte{0x9b, 0x21, 0x74, 0x76, 0x6b, 0x77, 0x64, 0x74}},
+	{Data1: 0x7d3a1c56, Data2: 0x5b0e, Data3: 0x4f6a, Data4: [8]byte{0x9b, 0x21, 0x74, 0x76, 0x6b, 0x77, 0x64, 0x74}},
+	{Data1: 0x7d3a1c57, Data2: 0x5b0e, Data3: 0x4f6a, Data4: [8]byte{0x9b, 0x21, 0x74, 0x76, 0x6b, 0x77, 0x64, 0x74}},
+}
+
+// guidAt: the GUID Open starts with, the last one that worked in this run
+// (an index into adapterGUIDs).
+var guidAt atomic.Int32
 
 // The tunnel carries IPv4 only. An IPv6 address and routes on the adapter
 // send IPv6 traffic there too, where it is dropped: without them it would go
@@ -42,7 +54,6 @@ const (
 
 func init() {
 	tun.WintunTunnelType = AdapterName
-	tun.WintunStaticRequestedGUID = &adapterGUID
 }
 
 // VPN tracks the physical network the engine's sockets go through.
@@ -175,7 +186,15 @@ func defaultInterface(family winipcfg.AddressFamily, skip winipcfg.LUID) uint32 
 // know its LUID yet).
 func isOurs(l winipcfg.LUID) bool {
 	g, err := l.GUID()
-	return err == nil && *g == adapterGUID
+	if err != nil {
+		return false
+	}
+	for _, a := range adapterGUIDs {
+		if *g == a {
+			return true
+		}
+	}
+	return false
 }
 
 // Protect binds a socket to the physical network (engine's netx.Protector).
@@ -199,10 +218,51 @@ func (v *VPN) Protect(fd uintptr) error {
 	return nil
 }
 
+// createAdapter creates the Wintun adapter with the GUID that worked last in
+// this run. When Windows refuses it the way it does after removing an
+// adapter with that GUID (see adapterGUIDs), it takes the next one; each
+// refusal costs about 15 s, Wintun's wait for the adapter to start.
+func createAdapter(mtu int, logf func(string, ...any)) (tun.Device, error) {
+	start := int(guidAt.Load())
+	var first error
+	tried := 0
+	for k := range adapterGUIDs {
+		i := (start + k) % len(adapterGUIDs)
+		g := adapterGUIDs[i]
+		dev, err := tun.CreateTUNWithRequestedGUID(AdapterName, &g, mtu)
+		tried++
+		if err == nil {
+			if i != start {
+				guidAt.Store(int32(i))
+				if logf != nil {
+					logf("network adapter: Windows refused the usual one (%v); TurnVK uses spare %d until it restarts", first, i)
+				}
+			}
+			return dev, nil
+		}
+		if first == nil {
+			first = err
+		}
+		if !refusedGUID(err) {
+			break
+		}
+	}
+	if tried > 1 {
+		return nil, fmt.Errorf("%w (the spare adapters too; restarting Windows clears this)", first)
+	}
+	return nil, first
+}
+
+// refusedGUID: the error Wintun returns when Windows will not start an
+// adapter with the requested GUID (device problem 31).
+func refusedGUID(err error) bool {
+	return errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND)
+}
+
 // Open creates the adapter for the engine's tunnel settings (engine's
 // TunFactory): address, routes for all traffic, DNS, MTU.
 func (v *VPN) Open(c *engine.WGConfig) (tun.Device, error) {
-	dev, err := tun.CreateTUN(AdapterName, c.MTU)
+	dev, err := createAdapter(c.MTU, v.logf)
 	if err != nil {
 		return nil, fmt.Errorf("creating the network adapter: %w", err)
 	}

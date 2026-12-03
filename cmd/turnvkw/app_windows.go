@@ -864,9 +864,7 @@ func (a *app) connect() error {
 		}
 		a.mu.Unlock()
 		if mine {
-			if err != nil {
-				a.logf("stopped: %v", err)
-			}
+			// The engine has logged why it stopped ("stopped: ...").
 			cancel()
 			e.Stop()
 			v.Close()
